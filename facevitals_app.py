@@ -11,6 +11,9 @@ from collections import deque
 from PIL import Image, ImageTk
 from scipy.signal import butter, sosfilt, sosfilt_zi, sosfiltfilt
 
+# Enhancement glue (skin tone / occlusion / lighting / resolution fixes). Never raises on import.
+import enhanced_session as enh
+
 
 # ============================================================
 # FACEVITALS - POS + CHROM LIVE / VIDEO APPLICATION
@@ -32,6 +35,10 @@ MAX_SAMPLE_GAP_SECONDS = 0.15
 MIN_VALID_REGIONS = 2
 MAX_REGION_SPREAD = 12.0
 MAX_AUTOCORR_DIFFERENCE = 15.0
+
+# ---- Enhancement switches ----
+USE_ENHANCEMENTS = True           # False = original POS + CHROM behaviour only
+LOCK_CAMERA_AUTO_CONTROLS = True  # webcam only: freeze auto-exposure / white balance once they settle
 
 # Forehead is a compact upper-face rectangle. Cheeks are rectangular
 # sampling regions positioned from eye, nose-tip and upper-lip landmarks.
@@ -163,6 +170,22 @@ def reset_all_regions():
 
 configure_sampling(FS_DEFAULT)
 reset_all_regions()
+
+enhanced_session = None
+
+
+def reset_enhanced():
+    """Start a fresh enhanced front end (new skin model, light model and HR tracker)."""
+    global enhanced_session
+    enhanced_session = None
+    if USE_ENHANCEMENTS and enh.AVAILABLE:
+        try:
+            enhanced_session = enh.EnhancedSession()
+        except Exception as error:
+            print(f"[FaceVitals] enhancements disabled: {error}")
+
+
+reset_enhanced()
 
 
 # ============================================================
@@ -682,6 +705,21 @@ camera_label = tk.Label(
 )
 camera_label.pack(expand=True)
 
+# Enhanced result + lighting / mask hints live under the preview (the results panel is already full).
+hint_label = tk.Label(
+    camera_frame, text="", font=("Arial", 9), fg="#FFC857", bg="#1B2836",
+    wraplength=640, justify="left", anchor="w"
+)
+hint_label.pack(side="bottom", fill="x", padx=8, pady=(0, 4), before=camera_label)
+enhanced_label = tk.Label(
+    camera_frame, text="", font=("Arial", 10, "bold"), fg="#00D084", bg="#1B2836", anchor="w"
+)
+enhanced_label.pack(side="bottom", fill="x", padx=8, before=camera_label)
+if not (USE_ENHANCEMENTS and enh.AVAILABLE):
+    enhanced_label.config(text="Enhancements OFF - using original POS + CHROM", fg="#FFC857")
+    if USE_ENHANCEMENTS:
+        hint_label.config(text=enh.IMPORT_ERROR[:220])
+
 results_frame = tk.LabelFrame(
     main_frame, text="Measurement Results",
     font=("Arial", 12, "bold"), fg="white", bg="#1B2836",
@@ -758,7 +796,24 @@ def process_frame(frame, elapsed_seconds, actual_fps):
     global last_reliable_result, latest_elapsed_seconds, last_combined_history_second
     latest_elapsed_seconds = float(elapsed_seconds)
     rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+    session = enhanced_session
+    # Untouched copy for the enhanced pulse measurement: boxes and text are drawn on `frame` below.
+    clean_frame = frame.copy() if session is not None else None
+    detect_rgb = rgb_frame
+    if session is not None and enh.needs_detection_boost(frame):
+        # Dim room: give the face detector a brightened COPY. Pulse colours still come from the original.
+        detect_rgb = cv2.cvtColor(enh.boost_for_detection(frame), cv2.COLOR_BGR2RGB)
+    detection_transform = None
+    if session is not None:
+        # Use the previous face box to enlarge a padded detector crop. Signal RGB
+        # extraction remains on the untouched original frame below.
+        try:
+            detect_rgb, detection_transform = session.prepare_detection_frame(detect_rgb)
+        except Exception as error:
+            print(f"[FaceVitals] detector upscaling skipped: {error}")
+            detection_transform = None
+    detector_input_shape = detect_rgb.shape[:2]
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=detect_rgb)
 
     global last_mp_timestamp
     timestamp_ms = max(int(elapsed_seconds * 1000), last_mp_timestamp + 1)
@@ -769,9 +824,14 @@ def process_frame(frame, elapsed_seconds, actual_fps):
     current_rgb = {}
     current_skin_ratios = {}
     current_rgb_changes = {}
+    region_boxes = {}
 
     if face_detected:
         landmarks = detection.face_landmarks[0]
+        if session is not None and detection_transform is not None:
+            landmarks = session.map_detection_landmarks(
+                landmarks, detection_transform, detector_input_shape, frame.shape
+            )
         height, width = frame.shape[:2]
         xs = [int(p.x * width) for p in landmarks]
         ys = [int(p.y * height) for p in landmarks]
@@ -785,6 +845,7 @@ def process_frame(frame, elapsed_seconds, actual_fps):
                 rgb_frame, landmarks, bbox, region
             )
             current_skin_ratios[region] = float(skin_ratio)
+            region_boxes[region] = coordinates
 
             if coordinates is not None:
                 x1, y1, x2, y2 = coordinates
@@ -825,11 +886,17 @@ def process_frame(frame, elapsed_seconds, actual_fps):
             # Keep the rolling signal state through brief ROI extraction dropouts.
             # Resetting here discarded the 10-second POS/CHROM windows and caused flicker.
 
+        if session is not None:
+            session.update_face_detection(bbox)
+            session.process(clean_frame, elapsed_seconds, region_boxes, bbox, landmarks)
+
         cv2.putText(
             frame, "FACE DETECTED", (18, 28),
             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2
         )
     else:
+        if session is not None:
+            session.update_face_detection(None)
         # A missed face frame is temporary; do not erase all accumulated signal windows.
         cv2.putText(
             frame, "NO FACE DETECTED", (18, 28),
@@ -904,6 +971,23 @@ def process_frame(frame, elapsed_seconds, actual_fps):
     else:
         final_status = "No BPM — insufficient valid signal from POS and CHROM"
 
+    enhanced_summary = session.estimate(elapsed_seconds) if session is not None else None
+    if session is not None and session.usable():
+        enhanced_bpm = float(enhanced_summary.bpm)
+        note = ""
+        if final_hr is not None and abs(final_hr - enhanced_bpm) > MAX_ALGORITHM_DIFFERENCE:
+            note = f"; original POS/CHROM differs by {abs(final_hr - enhanced_bpm):.1f} BPM"
+        final_hr = enhanced_bpm
+        final_conf = float(enhanced_summary.confidence)
+        estimate_source = f"ENHANCED-{enhanced_summary.method}"
+        final_status = (
+            f"Enhanced estimate — {enhanced_summary.method}, "
+            f"SNR {enhanced_summary.snr_db:.1f} dB{note}"
+        )
+    if session is not None:
+        enhanced_label.config(text=session.ui_line())
+        hint_label.config(text="  •  ".join(session.hints()))
+
     if final_hr is not None:
         current_second = int(elapsed_seconds)
         if current_second > last_combined_history_second:
@@ -930,8 +1014,7 @@ def process_frame(frame, elapsed_seconds, actual_fps):
         stop_button.config(bg="#C0392B")
         combined_history.clear()
         last_combined_history_second = int(elapsed_seconds)
-        # Hold the last accepted combined result briefly instead of flickering to blank.
-        held = last_reliable_result
+        # Hold the last accepted combined result briefly instead of flickering to blank.        held = last_reliable_result
         if held is not None and (time.monotonic() - held[2]) <= 5.0:
             final_hr_label.config(text=f"{held[0]:.1f} BPM")
             final_confidence_label.config(text=f"Last accepted confidence: {held[1]:.3f}")
@@ -1002,6 +1085,7 @@ def process_frame(frame, elapsed_seconds, actual_fps):
         row[f"{region}_CHROM_BPM"] = state["chrom_hr"]
         row[f"{region}_CHROM_Confidence"] = state["chrom_confidence"]
         row[f"{region}_CHROM_Status"] = state["chrom_status"]
+    row.update(session.csv_fields() if session is not None else enh.empty_csv_fields())
     record_rows.append(row)
 
     return frame
@@ -1064,11 +1148,24 @@ def start_camera():
         stop_source(manual=False)
 
     cap = cv2.VideoCapture(0)
-    # Request HD/30 FPS when supported. Timestamp resampling below keeps
-    # the analysis clock correct even if the webcam driver ignores the hints.
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-    cap.set(cv2.CAP_PROP_FPS, FS_DEFAULT)
+    camera_text = ""
+    if USE_ENHANCEMENTS and enh.AVAILABLE and cap.isOpened():
+        # MJPG HD at 30 fps, then freeze auto-exposure / white balance once they have settled.
+        final_status_label.config(text="Status: Settling camera exposure...", fg="#FFC857")
+        root.update_idletasks()
+        try:
+            camera_log, camera_text = enh.open_camera_settings(
+                cap, 1280, 720, FS_DEFAULT, lock_auto=LOCK_CAMERA_AUTO_CONTROLS
+            )
+            print("[FaceVitals] camera:", camera_log)
+        except Exception as error:
+            print(f"[FaceVitals] camera setup failed: {error}")
+    else:
+        # Request HD/30 FPS when supported. Timestamp resampling below keeps
+        # the analysis clock correct even if the webcam driver ignores the hints.
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        cap.set(cv2.CAP_PROP_FPS, FS_DEFAULT)
     if not cap.isOpened():
         cap.release()
         messagebox.showerror("Camera Error", "Could not access the webcam.")
@@ -1076,6 +1173,7 @@ def start_camera():
 
     configure_sampling(FS_DEFAULT)
     reset_all_regions()
+    reset_enhanced()
     last_reliable_result = None
     combined_history.clear()
     last_combined_history_second = -1
@@ -1085,7 +1183,9 @@ def start_camera():
     source_mode = "camera"
     source_running = True
     session_start = time.perf_counter()
-    source_label.config(text="Source: Live webcam")
+    source_label.config(
+        text="Source: Live webcam" + (f" | {camera_text}" if camera_text else "")
+    )
     final_status_label.config(text="Status: Warming up", fg="#FFC857")
     source_update()
 
@@ -1129,6 +1229,7 @@ def upload_video():
     analysis_fps = min(float(fps), FS_DEFAULT)
     configure_sampling(analysis_fps)
     reset_all_regions()
+    reset_enhanced()
     last_reliable_result = None
     combined_history.clear()
     last_combined_history_second = -1
@@ -1156,6 +1257,8 @@ def stop_source(manual=True):
             pass
         after_id = None
     if capture is not None:
+        if source_mode == "camera" and USE_ENHANCEMENTS and LOCK_CAMERA_AUTO_CONTROLS and enh.AVAILABLE:
+            enh.restore_auto_controls(capture)
         capture.release()
         capture = None
     camera_label.config(image="", text="Source is stopped")
