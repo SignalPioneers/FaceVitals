@@ -803,6 +803,16 @@ def process_frame(frame, elapsed_seconds, actual_fps):
     if session is not None and enh.needs_detection_boost(frame):
         # Dim room: give the face detector a brightened COPY. Pulse colours still come from the original.
         detect_rgb = cv2.cvtColor(enh.boost_for_detection(frame), cv2.COLOR_BGR2RGB)
+    detection_transform = None
+    if session is not None:
+        # Use the previous face box to enlarge a padded detector crop. Signal RGB
+        # extraction remains on the untouched original frame below.
+        try:
+            detect_rgb, detection_transform = session.prepare_detection_frame(detect_rgb)
+        except Exception as error:
+            print(f"[FaceVitals] detector upscaling skipped: {error}")
+            detection_transform = None
+    detector_input_shape = detect_rgb.shape[:2]
     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=detect_rgb)
 
     global last_mp_timestamp
@@ -818,6 +828,10 @@ def process_frame(frame, elapsed_seconds, actual_fps):
 
     if face_detected:
         landmarks = detection.face_landmarks[0]
+        if session is not None and detection_transform is not None:
+            landmarks = session.map_detection_landmarks(
+                landmarks, detection_transform, detector_input_shape, frame.shape
+            )
         height, width = frame.shape[:2]
         xs = [int(p.x * width) for p in landmarks]
         ys = [int(p.y * height) for p in landmarks]
@@ -873,6 +887,7 @@ def process_frame(frame, elapsed_seconds, actual_fps):
             # Resetting here discarded the 10-second POS/CHROM windows and caused flicker.
 
         if session is not None:
+            session.update_face_detection(bbox)
             session.process(clean_frame, elapsed_seconds, region_boxes, bbox, landmarks)
 
         cv2.putText(
@@ -880,6 +895,8 @@ def process_frame(frame, elapsed_seconds, actual_fps):
             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2
         )
     else:
+        if session is not None:
+            session.update_face_detection(None)
         # A missed face frame is temporary; do not erase all accumulated signal windows.
         cv2.putText(
             frame, "NO FACE DETECTED", (18, 28),

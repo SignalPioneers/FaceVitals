@@ -66,3 +66,32 @@ def test_frontend_and_adapter_process_application_roi_boxes():
     boxes={"Forehead":(115,70,205,100),"Left Cheek":(100,120,145,160),"Right Cheek":(175,120,220,160)}
     for i in range(8): assert session.process(frame,i/30.,boxes,(90,40,230,190)) is not None
     assert session.fe.buf
+
+
+def test_detector_upscaler_tracks_crop_and_maps_landmarks_back_to_frame():
+    from types import SimpleNamespace
+    session = enh.EnhancedSession()
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    full, full_transform = session.prepare_detection_frame(frame)
+    assert full is frame
+    assert full_transform.scale == 1.0
+
+    session.update_face_detection((120, 70, 160, 130))
+    crop, transform = session.prepare_detection_frame(frame)
+    assert crop.shape[0] > 60 and crop.shape[1] > 40
+    assert transform.scale > 1.0
+
+    detector_h, detector_w = crop.shape[:2]
+    point = SimpleNamespace(x=0.5, y=0.5, z=0.0)
+    mapped = session.map_detection_landmarks([point], transform, crop.shape, frame.shape)[0]
+    expected = transform.to_original(np.array([[detector_w / 2, detector_h / 2]]))[0]
+    np.testing.assert_allclose(
+        [mapped.x * frame.shape[1], mapped.y * frame.shape[0]], expected
+    )
+
+    session.update_face_detection(None)
+    session.update_face_detection(None)
+    reacquire, reacquire_transform = session.prepare_detection_frame(frame)
+    assert reacquire is frame
+    assert reacquire_transform.scale == 1.0

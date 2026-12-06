@@ -10,6 +10,7 @@ IMPORT_ERROR says why, and the app keeps running with its original POS + CHROM p
 """
 import os
 import sys
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -20,7 +21,7 @@ if _HERE not in sys.path:
 
 try:
     from facevitals_enhancements import (
-        EnhancedFrontEnd, FaceRoiBuilder, LightingCompensator,
+        EnhancedFrontEnd, FaceRoiBuilder, FaceUpscaler, LightingCompensator,
         configure_capture, lock_auto_controls,
     )
     AVAILABLE = True
@@ -100,10 +101,77 @@ class EnhancedSession:
             raise RuntimeError(IMPORT_ERROR)
         self.fe = EnhancedFrontEnd(roi_names=tuple(ROI_KEYS.values()))
         self.builder = FaceRoiBuilder()
+        # Detector-only upscaling; physiological RGB is always measured on original frames.
+        self.face_upscaler = FaceUpscaler(target_face_px=192, max_scale=4.0, margin=0.35)
+        self._last_face_bbox = None
+        self._missed_face_frames = 0
+        self._frames_since_full_scan = 0
         self.summary = None
         self.error = None
         self._summary_t = -1e9
         self._last_update_t = -1e9
+
+    # ---------------------------------------------------------- detector upscaling
+    def prepare_detection_frame(self, detector_frame):
+        """Prepare a padded, enlarged crop from the previous face box for MediaPipe.
+
+        The first frame is scanned full-frame. Periodic full-frame scans and crop-miss
+        recovery prevent the detector from becoming permanently locked to a stale crop.
+        The returned transform maps detector coordinates back to the original frame.
+        """
+        height, width = detector_frame.shape[:2]
+        force_full = (
+            self._last_face_bbox is None
+            or self._missed_face_frames >= 2
+            or self._frames_since_full_scan >= 44
+        )
+        if force_full:
+            self._frames_since_full_scan = 0
+            return detector_frame, FaceUpscaler.Transform(1.0, 0, 0)
+
+        x0, y0, x1, y1 = self._last_face_bbox
+        crop, transform = self.face_upscaler.prepare(
+            detector_frame, (x0, y0, x1 - x0, y1 - y0)
+        )
+        self._frames_since_full_scan += 1
+        return crop, transform
+
+    @staticmethod
+    def map_detection_landmarks(landmarks, transform, detector_shape, frame_shape):
+        """Map MediaPipe crop landmarks into original-frame normalized coordinates."""
+        detector_h, detector_w = detector_shape[:2]
+        frame_h, frame_w = frame_shape[:2]
+        mapped = []
+        for point in landmarks:
+            xy = np.array([[float(point.x) * detector_w,
+                            float(point.y) * detector_h]], dtype=float)
+            original_xy = transform.to_original(xy)[0]
+            values = {
+                "x": float(np.clip(original_xy[0] / frame_w, 0.0, 1.0)),
+                "y": float(np.clip(original_xy[1] / frame_h, 0.0, 1.0)),
+                "z": float(getattr(point, "z", 0.0)) * detector_w
+                     / max(transform.scale, 1e-9) / frame_w,
+            }
+            for attr in ("visibility", "presence"):
+                value = getattr(point, attr, None)
+                if value is not None:
+                    values[attr] = float(value)
+            mapped.append(SimpleNamespace(**values))
+        return mapped
+
+    def update_face_detection(self, face_bbox):
+        """Update the crop tracker with an original-frame (x0, y0, x1, y1) box."""
+        if face_bbox is None:
+            self._missed_face_frames += 1
+            if self._missed_face_frames >= 4:
+                self._last_face_bbox = None
+            return
+        x0, y0, x1, y1 = (int(v) for v in face_bbox)
+        if x1 <= x0 or y1 <= y0:
+            self.update_face_detection(None)
+            return
+        self._last_face_bbox = (x0, y0, x1, y1)
+        self._missed_face_frames = 0
 
     # ---------------------------------------------------------- per frame
     def process(self, clean_frame_bgr, t, region_boxes, face_bbox, landmarks=None):

@@ -5,7 +5,7 @@ The Tkinter application uses `enhanced_session.py` as its adapter to `facevitals
 - **Skin tone:** per-session chroma calibration, ITA profiling in suitable light, and tone-dependent window/patch weighting. Initial calibration still uses a broad YCrCb prior and needs diverse real-person validation.
 - **Lighting:** quality assessment, glare/shadow rejection, detector-only brightening in dim scenes and optional shared-background illumination cancellation.
 - **Occlusion:** per-region skin quality, exclusion of covered regions and warnings for masks/sunglasses/partial coverage. Skin-coloured hands remain difficult to distinguish.
-- **Resolution/timing:** ROI stabilisation, sub-pixel masks, timestamp resampling and spectral refinement are connected. `FaceUpscaler` is tested as a module but is not yet routed into MediaPipe detection in the application. Upscaling cannot recreate missing source detail.
+- **Resolution/timing:** ROI stabilisation, sub-pixel masks, timestamp resampling and spectral refinement are connected. `FaceUpscaler` now enlarges a padded crop around the previous face detection for MediaPipe landmark detection. Detected landmarks are mapped back to original-frame coordinates, while pulse RGB is still extracted from original, unscaled frames. The first frame, periodic reacquisition scans and crop-miss recovery use full-frame detection. Upscaling cannot recreate missing source detail.
 - **Fallback:** the legacy POS/CHROM path remains available if the package cannot import.
 
 ## Layout
