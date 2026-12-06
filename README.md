@@ -121,6 +121,7 @@ The repository includes the main desktop application, rPPG and signal-analysis s
 Additional documentation:
 - **[Development Workflow](docs/DEVELOPMENT_WORKFLOW.md)** – project pipeline and processing stages.
 - **[Python Code Documentation](docs/CODE_DOCUMENTATION.md)** – purpose and usage of Python files.
+- **[Enhancement Integration and Validation](docs/ENHANCEMENT_INTEGRATION.md)** – enhancement modules, automated checks and real-device validation.
 
 ## 10. Scope and limitations
 

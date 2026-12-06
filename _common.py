@@ -5,7 +5,7 @@ Conventions used everywhere in this package
 -------------------------------------------
 * Video frames are OpenCV BGR uint8 arrays, shape (H, W, 3).
 * Colour TRACES (the mean colour of a region over time) are RGB float arrays, shape (T, 3).
-* HR_BAND is the plausible heart-rate band: 0.7-3.0 Hz = 42-180 BPM.
+* HR_BAND is the plausible heart-rate band: 0.7-3.5 Hz = 42-210 BPM.
 
 pos_bvp / chrom_bvp here are compact reference versions of the published algorithms.
 FaceVitals already has its own POS and CHROM: keep using yours. These are only used
@@ -19,7 +19,7 @@ from typing import Tuple
 import numpy as np
 from scipy import signal
 
-HR_BAND: Tuple[float, float] = (0.7, 3.0)
+HR_BAND: Tuple[float, float] = (0.7, 3.5)
 
 
 def bandpass(x: np.ndarray, fs: float, band=HR_BAND, order: int = 3) -> np.ndarray:
